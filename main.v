@@ -73,6 +73,12 @@ const usage = 'usage:
   amber stats [-d folder]
       Show what is backed up and how much space it uses.
 
+  amber up [--force]
+      Replace this amber with the latest release for this OS and CPU, if it
+      is not already. It needs curl, and to be able to write to the folder amber
+      is in. --force replaces it even if it is already the latest release, or
+      was not built for a release (like one built from source).
+
   amber version
       Show the version of amber and the date it was released.
 
@@ -89,6 +95,7 @@ exit codes (the stage that failed):
   5  create index                                        25  write restored file
                                                          26  deleted at that time
                                                          30  fsck found problems
+                                                         40  update (amber up)
   6  open index
   7  read index
   8  write index
@@ -108,6 +115,7 @@ fn main() {
 		'ls' { cmd_ls(args) or { fail(err) } }
 		'restore' { cmd_restore(args) or { fail(err) } }
 		'stats' { cmd_stats(args) or { fail(err) } }
+		'up' { cmd_up(args) or { fail(err) } }
 		'version' { println(version_line()) }
 		else { exit_with_usage() }
 	}

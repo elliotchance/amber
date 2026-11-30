@@ -2,7 +2,7 @@ module main
 
 // Stage is the step of a command that failed. It's also the exit code, so it
 // is the same for every command. Numbers are grouped: 2-9 general and the
-// index, 10-19 backing up, 20-29 restoring.
+// index, 10-19 backing up, 20-29 restoring, 40 updating.
 enum Stage {
 	success        = 0
 	unknown        = 1 // a bug: every error should have a stage
@@ -26,6 +26,7 @@ enum Stage {
 	write_target   = 25
 	deleted        = 26 // the path was deleted at that time
 	fsck           = 30 // fsck found problems
+	update         = 40 // up couldn't download or replace amber
 }
 
 struct StageError {
