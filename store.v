@@ -13,8 +13,16 @@ const default_no_compress = ['*.7z', '*.aac', '*.apk', '*.avi', '*.br', '*.bz2',
 
 // StoreOptions decide how chunks are stored.
 struct StoreOptions {
-	blksize     i64      // the block size of the backup folder
-	no_compress []string // patterns of files that are stored as is
+	blksize      i64      // the block size of the backup folder
+	no_compress  []string // patterns of files that are stored as is
+	small_chunks i64 = 1 // chunks smaller than this are stored in the index
+}
+
+// in_index is true for a chunk of size bytes that's stored in the index
+// rather than as a file. The empty chunk always is, since small_chunks is at
+// least 1.
+fn in_index(size i64, small_chunks i64) bool {
+	return size < small_chunks
 }
 
 const hash_buffer_size = 1 << 20
@@ -40,11 +48,12 @@ fn object_path(dir string, sha string) string {
 	return os.join_path(dir, sha[0..2], sha[2..4], sha)
 }
 
-// should_compress is true unless the chunk is smaller than a block (it can't
-// use less space) or its file matches a no_compress pattern (ignoring case). A
-// zipped chunk is still only kept if it's smaller.
+// should_compress is true unless the chunk is a file smaller than a block (it
+// can't use less space) or its file matches a no_compress pattern (ignoring
+// case). A chunk in the index can use less space at any size. A compressed
+// chunk is still only kept if it's smaller.
 fn should_compress(path string, size i64, opts StoreOptions) bool {
-	if size < opts.blksize {
+	if size < opts.blksize && !in_index(size, opts.small_chunks) {
 		return false
 	}
 	patterns := opts.no_compress.map(it.to_lower())
@@ -60,10 +69,14 @@ fn should_compress(path string, size i64, opts StoreOptions) bool {
 
 // encode_chunk returns the bytes to store for a chunk and their compression.
 // Chunks are at most max_chunk, so this happens in memory. A compressed chunk
-// is a standard ZIP archive with one entry, so `unzip -p` can read it.
+// file is a standard ZIP archive with one entry, so `unzip -p` can read it. A
+// compressed chunk in the index is only the deflated bytes (DEFLATE).
 fn encode_chunk(path string, sha string, chunk []u8, opts StoreOptions) !([]u8, string) {
 	if should_compress(path, chunk.len, opts) {
 		if compressed := deflate_smaller(chunk) {
+			if in_index(chunk.len, opts.small_chunks) {
+				return compressed, 'DEFLATE'
+			}
 			zipped := zip_single_entry(sha, chunk, compressed)
 			if zipped.len < chunk.len {
 				return zipped, 'ZIP'
@@ -98,25 +111,56 @@ fn remove_object(dir string, sha string) {
 	remove_empty_parents(path)
 }
 
-// read_object returns the original contents of the object sha and checks them
-// against sha.
+// read_object returns the original contents of the object file sha and
+// checks them against sha.
 fn read_object(dir string, sha string, compression string) ![]u8 {
 	path := object_path(dir, sha)
 	if !os.is_file(path) {
 		return stage_error(.missing_object, 'object ${sha} is missing')
 	}
 	stored := os.read_bytes(path) or { return at(.missing_object, err) }
-	data := if compression == 'ZIP' {
-		unzip_single_entry(stored) or {
-			return stage_error(.decompress, 'object ${sha}: ${err.msg()}')
+	return decode_object(sha, stored, compression, 0)!
+}
+
+// decode_object returns the original contents of the stored bytes of the
+// object sha (size is only needed for DEFLATE) and checks them against sha.
+fn decode_object(sha string, stored []u8, compression string, size i64) ![]u8 {
+	data := match compression {
+		'ZIP' {
+			unzip_single_entry(stored) or {
+				return stage_error(.decompress, 'object ${sha}: ${err.msg()}')
+			}
 		}
-	} else {
-		stored
+		'DEFLATE' {
+			if size < 0 || size > max_chunk {
+				return stage_error(.decompress, 'object ${sha}: invalid size ${size}')
+			}
+			inflate_chunk(stored, int(size)) or {
+				return stage_error(.decompress, 'object ${sha}: ${err.msg()}')
+			}
+		}
+		else {
+			stored
+		}
 	}
 	if sha256.sum(data).hex() != sha {
 		return stage_error(.checksum, 'object ${sha} does not match its SHA-256')
 	}
 	return data
+}
+
+// zip_to_deflate returns the deflated bytes inside a ZIP object, without
+// decompressing them, to move it into the index.
+fn zip_to_deflate(data []u8) ![]u8 {
+	if data.len < 30 || get_u32(data, 0) != 0x04034b50 || get_u16(data, 8) != 8 {
+		return error('not a ZIP object')
+	}
+	csize := int(get_u32(data, 18))
+	start := 30 + int(get_u16(data, 26)) + int(get_u16(data, 28))
+	if start + csize > data.len {
+		return error('truncated ZIP object')
+	}
+	return data[start..start + csize].clone()
 }
 
 fn check_room(path string, needed i64, room i64) ! {
@@ -219,7 +263,8 @@ fn get_u32(data []u8, pos int) u32 {
 }
 
 // remove_empty_parents removes the AB/CD folders of an object if they're
-// empty. os.rmdir fails (and does nothing) if they're not.
+// empty, so removing the last object in a folder never leaves it behind.
+// os.rmdir fails (and does nothing) if they're not.
 fn remove_empty_parents(object string) {
 	os.rmdir(os.dir(object)) or {}
 	os.rmdir(os.dir(os.dir(object))) or {}

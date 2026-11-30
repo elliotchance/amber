@@ -12,6 +12,9 @@ was at any point in time.
   changed, and identical files are only stored once.
 - **Compression.** Files are compressed when that saves space. Already
   compressed formats are skipped, and the list is configurable.
+- **Small files in the index.** Files under 4 KB (configurable) are stored in
+  the index rather than as files of their own, so they don't each waste a
+  disk block.
 - **Restore by time.** List or restore any file or folder as it was at a given
   time. Restoring something that was deleted then tells you the time to use.
 - **Limits and cleanup.** Cap the number of versions, the total size and how
@@ -55,7 +58,17 @@ v1.2.3 2026-11-18
 ```
 
 Existing backups are upgraded automatically the first time a new version
-opens them. A backup used by a newer amber can't be opened by an older one.
+opens them (any command does it, even `ls`). A backup used by a newer amber
+can't be opened by an older one.
+
+A backup made before small chunks were stored in the index is upgraded with
+`--small-chunks 1`, so only empty files move into the index and the upgrade
+is quick. To match new backups, run:
+
+```sh
+amber config -d /Volumes/Backup/documents --small-chunks 4K
+amber cleanup -d /Volumes/Backup/documents
+```
 
 ## Usage
 
@@ -132,6 +145,7 @@ amber config -d /Volumes/Backup/documents --max-versions 10 --min-versions 2 --m
 amber config -d /Volumes/Backup/documents --keep-deleted 90
 amber config -d /Volumes/Backup/documents --no-compress "*.log" --no-compress "/Videos"
 amber config -d /Volumes/Backup/documents --compress "*.zip"
+amber config -d /Volumes/Backup/documents --small-chunks 64K
 amber config -d /Volumes/Backup/documents --include /Music --exclude "*.iso" --remove-exclude "*.tmp"
 amber config -d /Volumes/Backup/documents --root /Volumes/Other/Documents
 ```
@@ -146,6 +160,7 @@ amber config -d /Volumes/Backup/documents --root /Volumes/Other/Documents
 | `--min-versions n` | unlimited | To stay under `--max-size`, the oldest previous versions can be removed, but each file keeps at least this many. With the default nothing is removed, and `backup` stops when it's full. |
 | `--keep-deleted days` | forever | How long a deleted file is kept. After that, every version of it is removed. |
 | `--no-compress pattern` | already compressed formats | Adds a pattern of files that aren't compressed, matched like excludes but ignoring case. `--compress pattern` removes one. Changes only affect files backed up from then on. |
+| `--small-chunks size` | `4K` | Chunks smaller than this are stored in the index (`db.vsql`) rather than as files in the backup folder. It must be at least `1`, so empty files are always in the index. Files are stored in chunks of up to 16 MB, so anything larger stores everything in the index, which works but makes the index as big as the backup. `cleanup` moves the chunks that are already stored. |
 
 The latest version of a file that still exists is never removed.
 
@@ -166,8 +181,21 @@ Removes the versions the settings no longer allow. `backup` does the same
 every time it runs. `--excluded` also removes every version of the files the
 includes and excludes no longer back up.
 
-`cleanup` then vacuums the index (`db.vsql`) to give back the space of what was
-removed, and shows how much smaller it got:
+Then it moves chunks into or out of the index to match `--small-chunks`.
+Moving a chunk never compresses it again, so changing `--no-compress` never
+changes what's already stored. A chunk is written to its new place before
+it's removed from the old one, and folders left empty are removed.
+
+```
+$ amber config -d /Volumes/Backup/documents --small-chunks 100K
+$ amber cleanup -d /Volumes/Backup/documents
+nothing to prune
+moved    20 chunks into the index, 0 out of it
+vacuumed index 155.6 KB -> 110.6 KB (28% smaller)
+```
+
+Finally, it vacuums the index (`db.vsql`) to give back the space of what was
+removed or moved out, and shows how much smaller it got:
 
 ```
 pruned   12 old versions, 9 objects, 1.4 GB
@@ -181,7 +209,8 @@ amber fsck -d /Volumes/Backup/documents
 amber fsck -d /Volumes/Backup/documents --hash
 ```
 
-Checks that nothing in the backup folder is missing or out of place. `--hash`
+Checks that nothing in the backup folder or the index is missing or out of
+place. `--hash`
 also reads everything back and checks its contents, which reads the whole
 backup.
 

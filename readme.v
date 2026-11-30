@@ -66,6 +66,9 @@ fn readme_markdown(b Backup, config Config, last_backup i64, now i64) string {
 			init << '--compress ${shell_quote(pattern)}'
 		}
 	}
+	if config.small_chunks != default_small_chunks {
+		init << '--small-chunks ${format_max_size(config.small_chunks)}'
+	}
 
 	mut lines := []string{}
 	lines << '# amber backup'

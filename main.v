@@ -7,7 +7,7 @@ import time
 const usage = 'usage:
   amber init -d folder [--root folder] [--include pattern ...] [--exclude pattern ...]
              [--max-versions n] [--min-versions n] [--max-size size] [--keep-deleted days]
-             [--no-compress pattern ...] [--compress pattern ...]
+             [--no-compress pattern ...] [--compress pattern ...] [--small-chunks size]
       Create a new backup folder, which must not exist yet. --root is the folder
       to back up (default the current folder). Every path in the backup is
       relative to it.
@@ -21,6 +21,7 @@ const usage = 'usage:
   amber config [-d folder] [--root folder] [--include pattern ...] [--remove-include pattern ...]
                [--exclude pattern ...] [--remove-exclude pattern ...] [--max-versions n] [--min-versions n] [--max-size size]
                [--keep-deleted days] [--no-compress pattern ...] [--compress pattern ...]
+               [--small-chunks size]
       Show the settings, or change them. Limits default to "unlimited".
       --root changes the folder that is backed up, for when the files have
       moved. Nothing else changes.
@@ -39,6 +40,12 @@ const usage = 'usage:
       --compress removes one. They are matched like excludes, ignoring case, and
       start as a list of already compressed formats (like "*.mp3"). Changes
       only affect chunks stored from then on.
+      --small-chunks (default 4K) stores chunks smaller than it in the index
+      rather than as files, which saves space and files for small files. It
+      must be at least 1 (empty files are always in the index), and anything
+      over 16M stores every chunk in the index. Chunks in the index are
+      compressed at any size (unless --no-compress matches). cleanup moves the
+      chunks that are already stored when it changes.
 
   amber backup [-d folder]
       Back up every included file that is new or has changed. It runs cleanup
@@ -49,8 +56,9 @@ const usage = 'usage:
       longer included (or are now excluded).
       Remove the versions and chunks that the limits no longer allow (old
       versions past --max-versions, files deleted longer ago than
-      --keep-deleted, and old versions to fit --max-size). Then vacuum the
-      index to make it as small as it can be, and show how much smaller it got.
+      --keep-deleted, and old versions to fit --max-size). Then move chunks
+      into or out of the index to match --small-chunks, and vacuum the index
+      to make it as small as it can be, and show how much smaller it got.
 
   amber fsck [-d folder] [--hash]
       Check that the index and the stored chunks agree: every chunk in the
@@ -134,6 +142,8 @@ fn cmd_init(args []string) ! {
 	keep_deleted := parse_keep_deleted(fp.string('keep-deleted', 0, 'forever', ''))!
 	add_no_compress := fp.string_multi('no-compress', 0, '')
 	remove_no_compress := fp.string_multi('compress', 0, '')
+	small_chunks := parse_small_chunks(fp.string('small-chunks', 0, format_max_size(default_small_chunks),
+		''))!
 	fp.finalize() or { return at(.usage, err) }
 	b := new_backup(dir, file)
 
@@ -158,6 +168,7 @@ fn cmd_init(args []string) ! {
 		max_size:     max_size
 		keep_deleted: keep_deleted
 		no_compress:  no_compress_list(default_no_compress, add_no_compress, remove_no_compress)!
+		small_chunks: small_chunks
 	})!
 	update_readme(b, now)
 	println('created ${dir}')
@@ -178,6 +189,7 @@ fn cmd_config(args []string) ! {
 	min_arg := fp.string('min-versions', 0, '', '')
 	add_no_compress := fp.string_multi('no-compress', 0, '')
 	remove_no_compress := fp.string_multi('compress', 0, '')
+	small_arg := fp.string('small-chunks', 0, '', '')
 	fp.finalize() or { return at(.usage, err) }
 	b := new_backup(dir, file)
 
@@ -202,6 +214,9 @@ fn cmd_config(args []string) ! {
 	}
 	if keep_arg != '' {
 		parse_keep_deleted(keep_arg)!
+	}
+	if small_arg != '' {
+		parse_small_chunks(small_arg)!
 	}
 	root := if root_arg == '' { '' } else { check_root(root_arg)! }
 	check_patterns(add_includes, add_excludes)!
@@ -235,6 +250,9 @@ fn cmd_config(args []string) ! {
 	if keep_arg != '' {
 		set_keep_deleted(b, parse_keep_deleted(keep_arg)!)!
 	}
+	if small_arg != '' {
+		set_small_chunks(b, parse_small_chunks(small_arg)!)!
+	}
 
 	mut db := open_database(b)!
 	defer {
@@ -266,6 +284,7 @@ fn config_lines(config Config) []string {
 	lines << 'Max size:       ${format_max_size(config.max_size)}'
 	lines << 'Keep deleted:   ${format_keep_deleted(config.keep_deleted)}'
 	lines << wrap_list('No compress:    ', config.no_compress, 80)
+	lines << 'Small chunks:   ${format_max_size(config.small_chunks)}'
 	return lines
 }
 

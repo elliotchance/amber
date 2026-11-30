@@ -91,7 +91,7 @@ fn shell_quote(s string) string {
 // restore_file writes the chunks of v to out, which must not exist yet. Each
 // chunk is checked against its SHA-256 as it's read, and the whole file
 // against v.sha256 at the end.
-fn restore_file(mut db vsql.Connection, dir string, objects map[string]string, v FileVersion, out string) ! {
+fn restore_file(mut db vsql.Connection, dir string, objects map[string]StoredObject, v FileVersion, out string) ! {
 	chunks := if v.manifest == '' { [v.sha256] } else { manifest_chunks(mut db, v.manifest)! }
 	mut f := os.create(out) or { return at(.write_target, err) }
 	defer {
@@ -99,10 +99,10 @@ fn restore_file(mut db vsql.Connection, dir string, objects map[string]string, v
 	}
 	mut whole := sha256.new()
 	for sha in chunks {
-		compression := objects[sha] or {
+		o := objects[sha] or {
 			return stage_error(.missing_object, '${v.path}: chunk ${sha} is not in the index')
 		}
-		data := read_object(dir, sha, compression) or {
+		data := load_object(mut db, dir, sha, o) or {
 			return stage_error(if err is StageError { err.stage } else { Stage.missing_object },
 				'${v.path}: ${err.msg()}')
 		}

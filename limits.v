@@ -52,6 +52,20 @@ fn parse_max_size(s string) !i64 {
 	return i64(strconv.atof64(number) or { return invalid } * f64(multiplier))
 }
 
+// parse_small_chunks parses the size that chunks must be smaller than to be
+// stored in the index, like --max-size but at least 1 and never unlimited.
+fn parse_small_chunks(s string) !i64 {
+	invalid := stage_error(.usage, 'invalid small chunks "${s}", use a size of at least 1 like 4K (base 10, 1K is 1000 bytes)')
+	if s == 'unlimited' {
+		return invalid
+	}
+	n := parse_max_size(s) or { return invalid }
+	if n < 1 {
+		return invalid
+	}
+	return n
+}
+
 // check_versions checks min_versions isn't more than max_versions.
 fn check_versions(min_versions i64, max_versions i64) ! {
 	if min_versions != unlimited && max_versions != unlimited && min_versions > max_versions {

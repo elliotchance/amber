@@ -14,13 +14,16 @@ struct CleanupStats {
 	PruneStats
 	index_before i64 // size of the index file before the vacuum
 	index_after  i64 // size of the index file after the vacuum
+	moves        MoveStats
 }
 
 // cleanup removes everything the limits no longer allow (the same as backup
 // does before it starts), at now (microseconds since the UNIX epoch).
 // With excluded, it also removes every version of paths that the includes
-// and excludes no longer back up. Then it vacuums the index to give back the
-// space of the rows that were removed.
+// and excludes no longer back up. Then it moves the chunks that small_chunks
+// says are on the wrong side (in the index or a file), and vacuums the index
+// to give back the space of the rows and chunks that were removed or moved
+// out.
 fn cleanup(b Backup, now i64, excluded bool, log fn (string)) !CleanupStats {
 	dir := b.dir
 	mut db := open_database(b)!
@@ -33,6 +36,8 @@ fn cleanup(b Backup, now i64, excluded bool, log fn (string)) !CleanupStats {
 		log('nothing to prune')
 	}
 
+	moves := move_chunks(mut db, config, log)!
+
 	// FULL packs every page as tightly as it can, but locks the index while it
 	// does. That's fine, because only one amber uses an index at a time.
 	before := os.file_size(b.index)
@@ -43,6 +48,7 @@ fn cleanup(b Backup, now i64, excluded bool, log fn (string)) !CleanupStats {
 		PruneStats:   pruned
 		index_before: i64(before)
 		index_after:  i64(after)
+		moves:        moves
 	}
 }
 
@@ -95,9 +101,9 @@ fn prune_with(mut db vsql.Connection, config Config, now i64, excluded bool, log
 	// Only once the rows are gone, so the index never points at a missing
 	// object. Failing to remove a file only leaves an unused object behind.
 	for sha in p.freed {
-		path := object_path(config.dir, sha)
-		os.rm(path) or {}
-		remove_empty_parents(path)
+		if sha !in p.in_index {
+			remove_object(config.dir, sha)
+		}
 	}
 
 	result := PruneStats{
@@ -145,10 +151,15 @@ fn plan_prune(mut db vsql.Connection, config Config, now i64, excluded bool) !Pr
 		refs[sha]++
 	}
 	mut stored_sizes := map[string]i64{}
+	mut in_index := map[string]bool{}
 	mut total := i64(0)
-	for row in db.query('SELECT sha256, stored_size FROM objects')! {
+	for row in db.query('SELECT sha256, stored_size, data IS NULL AS on_disk FROM objects')! {
 		size := row.get('STORED_SIZE')!.int_value()
-		stored_sizes[row.get_string('SHA256')!] = size
+		sha := row.get_string('SHA256')!
+		stored_sizes[sha] = size
+		if row.get_bool('ON_DISK')! == .is_false {
+			in_index[sha] = true
+		}
 		total += size
 	}
 
@@ -157,6 +168,7 @@ fn plan_prune(mut db vsql.Connection, config Config, now i64, excluded bool) !Pr
 		manifest_refs: manifest_refs
 		parts:         parts
 		stored_sizes:  stored_sizes
+		in_index:      in_index
 		total:         total
 	}
 
@@ -263,7 +275,8 @@ mut:
 	manifest_refs   map[string]int // versions using each manifest
 	parts           map[string][]string
 	stored_sizes    map[string]i64
-	total           i64 // stored bytes still in use
+	in_index        map[string]bool // objects in the index, not files
+	total           i64             // stored bytes still in use
 	remove          []PruneRow
 	freed           []string // objects no longer used
 	freed_manifests []string
