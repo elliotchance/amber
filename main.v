@@ -40,7 +40,7 @@ const usage = 'usage:
       --compress removes one. They are matched like excludes, ignoring case, and
       start as a list of already compressed formats (like "*.mp3"). Changes
       only affect chunks stored from then on.
-      --small-chunks (default 4K) stores chunks smaller than it in the index
+      --small-chunks (default 4096) stores chunks smaller than it in the index
       rather than as files, which saves space and files for small files. It
       must be at least 1 (empty files are always in the index), and anything
       over 16M stores every chunk in the index. Chunks in the index are

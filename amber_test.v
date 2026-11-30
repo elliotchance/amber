@@ -1350,7 +1350,7 @@ fn test_parse_small_chunks() {
 		}
 		assert false, bad
 	}
-	assert format_max_size(default_small_chunks) == '4K'
+	assert format_max_size(default_small_chunks) == '4096'
 }
 
 // schema_v1 is the index as amber v1.0 made it, before small chunks.

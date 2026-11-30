@@ -30,8 +30,8 @@ const objects_check = "CHECK (compression IN ('NONE', 'ZIP', 'DEFLATE')
 		AND (compression <> 'DEFLATE' OR data IS NOT NULL))"
 
 // default_small_chunks is the small_chunks of a new backup: chunks smaller
-// than about a disk block, which would waste most of it as a file.
-const default_small_chunks = i64(4000)
+// than a typical disk block, which would waste most of it as a file.
+const default_small_chunks = i64(4096)
 
 // schema_version is the version of the index this amber reads and writes.
 const schema_version = migrations.len + 1
