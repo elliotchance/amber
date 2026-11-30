@@ -49,7 +49,8 @@ const usage = 'usage:
       longer included (or are now excluded).
       Remove the versions and chunks that the limits no longer allow (old
       versions past --max-versions, files deleted longer ago than
-      --keep-deleted, and old versions to fit --max-size).
+      --keep-deleted, and old versions to fit --max-size). Then vacuum the
+      index to make it as small as it can be, and show how much smaller it got.
 
   amber fsck [-d folder] [--hash]
       Check that the index and the stored chunks agree: every chunk in the
@@ -297,13 +298,10 @@ fn cmd_cleanup(args []string) ! {
 	b := new_backup(dir, file)
 
 	now := time_to_us(time.utc())
-	result := cleanup(b, now, excluded, fn (line string) {
+	cleanup(b, now, excluded, fn (line string) {
 		println(line)
 	})!
 	update_readme(b, now)
-	if result.versions == 0 {
-		println('nothing to clean up')
-	}
 }
 
 fn cmd_fsck(args []string) ! {
