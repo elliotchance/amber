@@ -857,6 +857,36 @@ fn test_cleanup() {
 	assert cleanup(e.db, 4 * day, false, fn (_ string) {})!.versions == 0
 }
 
+fn test_cleanup_vacuums_index() {
+	e := new_env('cleanup_vacuum')
+	e.init([])
+	for i in 1 .. 4 {
+		for j in 0 .. 200 {
+			e.write('f${j}.txt', '${i} ${j}')
+		}
+		e.backup(i * day)
+	}
+	set_limits(e.db, 0, none)!
+	mut lines := &[]string{}
+	result := cleanup(e.db, 4 * day, false, fn [mut lines] (line string) {
+		lines << line
+	})!
+	assert result.versions == 400
+	assert result.index_after < result.index_before
+	assert result.index_after == i64(os.file_size(e.db.index))
+	assert lines.last().starts_with('vacuumed index ')
+	assert lines.last().ends_with('% smaller)')
+	for j in 0 .. 200 {
+		assert e.versions('f${j}.txt') == [3]
+	}
+}
+
+fn test_vacuum_summary() {
+	assert vacuum_summary(4000, 3000) == '4.0 KB -> 3.0 KB (25% smaller)'
+	assert vacuum_summary(4000, 4000) == '4.0 KB (no smaller)'
+	assert vacuum_summary(0, 0) == '0 B (no smaller)'
+}
+
 fn test_no_compress_patterns() {
 	e := new_env('no_compress')
 	create_database(e.db, Config{

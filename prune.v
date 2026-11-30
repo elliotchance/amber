@@ -10,18 +10,50 @@ mut:
 	bytes    i64 // stored bytes freed
 }
 
+struct CleanupStats {
+	PruneStats
+	index_before i64 // size of the index file before the vacuum
+	index_after  i64 // size of the index file after the vacuum
+}
+
 // cleanup removes everything the limits no longer allow (the same as backup
 // does before it starts), at now (microseconds since the UNIX epoch).
 // With excluded, it also removes every version of paths that the includes
-// and excludes no longer back up.
-fn cleanup(b Backup, now i64, excluded bool, log fn (string)) !PruneStats {
+// and excludes no longer back up. Then it vacuums the index to give back the
+// space of the rows that were removed.
+fn cleanup(b Backup, now i64, excluded bool, log fn (string)) !CleanupStats {
 	dir := b.dir
 	mut db := open_database(b)!
 	defer {
 		db.close()
 	}
 	config := read_config(mut db, dir)!
-	return prune_with(mut db, config, now, excluded, log)!
+	pruned := prune_with(mut db, config, now, excluded, log)!
+	if pruned.versions == 0 {
+		log('nothing to prune')
+	}
+
+	// FULL packs every page as tightly as it can, but locks the index while it
+	// does. That's fine, because only one amber uses an index at a time.
+	before := os.file_size(b.index)
+	db.query('VACUUM FULL') or { return at(.write_index, err) }
+	after := os.file_size(b.index)
+	log('vacuumed index ${vacuum_summary(before, after)}')
+	return CleanupStats{
+		PruneStats:   pruned
+		index_before: i64(before)
+		index_after:  i64(after)
+	}
+}
+
+// vacuum_summary describes how much smaller the index got, such as
+// "1.2 MB -> 800 KB (33% smaller)".
+fn vacuum_summary(before u64, after u64) string {
+	if before == 0 || after >= before {
+		return '${human_size(i64(after))} (no smaller)'
+	}
+	percent := (before - after) * 100 / before
+	return '${human_size(i64(before))} -> ${human_size(i64(after))} (${percent}% smaller)'
 }
 
 struct PruneRow {

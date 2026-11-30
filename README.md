@@ -153,6 +153,14 @@ Removes the versions the settings no longer allow. `backup` does the same
 every time it runs. `--excluded` also removes every version of the files the
 includes and excludes no longer back up.
 
+`cleanup` then vacuums the index (`db.vsql`) to give back the space of what was
+removed, and shows how much smaller it got:
+
+```
+pruned   12 old versions, 9 objects, 1.4 GB
+vacuumed index 4.2 MB -> 3.1 MB (26% smaller)
+```
+
 ### Check
 
 ```sh
