@@ -77,6 +77,7 @@ jobs:
           ./amber init -d "$RUNNER_TEMP/backup" --root "$PWD" --exclude /.git
           ./amber backup -d "$RUNNER_TEMP/backup"
           ./amber fsck -d "$RUNNER_TEMP/backup" --hash
+          AMBER=./amber sh tests/up.sh
           zip amber-${{ matrix.os }}.zip amber
 
       - name: Upload zip

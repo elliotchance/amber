@@ -1157,3 +1157,16 @@ fn test_backup_detects_moves() {
 	assert e.versions('docs/a.txt') == [1]
 	assert ls(e.db, ['.'], 1 * day)!.any(it.ends_with('  a.txt'))
 }
+
+fn test_is_release() {
+	assert is_release('v1.2.3')
+	assert is_release('v1')
+	assert !is_release('dev')
+	assert !is_release('dev-1a2b3c4')
+	assert !is_release('v1.2.3-4-g1a2b3c4')
+	assert !is_release('')
+}
+
+fn test_release_platform() {
+	assert release_platform() in ['linux-x86-64', 'linux-arm64', 'macos-x86-64', 'macos-arm64']
+}

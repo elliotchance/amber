@@ -32,8 +32,21 @@ On Linux or macOS:
 curl -fsSL https://raw.githubusercontent.com/elliotchance/amber/main/install.sh | sh
 ```
 
-It installs the latest release in `~/.local/bin` (or `AMBER_INSTALL_DIR`). Run it
-again to update.
+It installs the latest release in `~/.local/bin` (or `AMBER_INSTALL_DIR`).
+
+`amber up` updates it to the latest release, however it was installed:
+
+```
+$ amber up
+Downloading amber-macos-arm64.zip (v1.2.4)
+Replaced /Users/me/.local/bin/amber with amber v1.2.4
+```
+
+It does nothing if it's already the latest release. It needs `curl`, and must
+be able to write to the folder amber is in (use `sudo` for one in
+`/usr/local/bin`). An amber that wasn't built for a release, like one built
+from source, is only replaced with `--force`, which also replaces it when it's
+already the latest release.
 
 `amber version` shows the version you have:
 
@@ -241,6 +254,7 @@ Every command uses the same exit codes, so scripts can tell what failed:
 | 25 | A restored file couldn't be written |
 | 26 | The path was deleted at that time |
 | 30 | `fsck` found problems |
+| 40 | `up` couldn't download or replace amber |
 
 ## Development
 
