@@ -1353,32 +1353,12 @@ fn test_parse_small_chunks() {
 	assert format_max_size(default_small_chunks) == '4096'
 }
 
-// schema_v1 is the index as amber v1.0 made it, before small chunks.
-const schema_v1 = [
-	'CREATE TABLE config (version INTEGER NOT NULL, root VARCHAR(4096) NOT NULL,
-		created TIMESTAMP(6) NOT NULL, max_versions INTEGER CHECK (max_versions >= 0),
-		min_versions INTEGER CHECK (min_versions >= 0), max_size BIGINT CHECK (max_size >= 0),
-		keep_deleted INTEGER CHECK (keep_deleted >= 0))',
-	'CREATE TABLE no_compress (glob VARCHAR(4096) NOT NULL PRIMARY KEY)',
-	"CREATE TABLE patterns (kind VARCHAR(7) NOT NULL CHECK (kind IN ('include', 'exclude')),
-		glob VARCHAR(4096) NOT NULL, seq INTEGER DEFAULT 0 NOT NULL)",
-	"CREATE TABLE objects (sha256 VARCHAR(64) NOT NULL PRIMARY KEY, size BIGINT NOT NULL,
-		stored_size BIGINT NOT NULL,
-		compression VARCHAR(4) NOT NULL CHECK (compression IN ('NONE', 'ZIP')))",
-	'CREATE TABLE parts (manifest VARCHAR(64) NOT NULL, seq INTEGER NOT NULL,
-		sha256 VARCHAR(64) NOT NULL, PRIMARY KEY (manifest, seq))',
-	'CREATE TABLE files (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-		path VARCHAR(4096) NOT NULL, version INTEGER NOT NULL, size BIGINT,
-		modified TIMESTAMP(6), sha256 VARCHAR(64), manifest VARCHAR(64),
-		deleted BOOLEAN NOT NULL, backed_up TIMESTAMP(6) NOT NULL, UNIQUE (path, version))',
-]
-
 fn test_migrate_from_version_1() {
 	e := new_env('migrate')
 	os.mkdir_all(e.dest)!
 	other := sha256.sum('x'.bytes()).hex()
 	mut db := vsql.open(db_file(e.dest))!
-	for statement in schema_v1 {
+	for statement in migration_1 {
 		db.query(statement)!
 	}
 	db.query("INSERT INTO config (version, root, created) VALUES (1, '${e.src}', TIMESTAMP '2026-01-01 00:00:00')")!
@@ -1405,36 +1385,30 @@ fn test_migrate_from_version_1() {
 	assert objects[empty_sha256].in_index
 	assert !objects[other].in_index
 	// The CHECK of the new schema is there: ZIP is never in the index.
-	db.query("UPDATE objects SET compression = 'ZIP' WHERE size = 0") or {
-		db.close()
-		assert !os.exists(object_path(e.dest, empty_sha256))
-		assert e.object_folders() == [other[..2]]
-		assert os.read_file(os.join_path(e.restore_all('restored'), 'empty.txt'))! == ''
-		return
-	}
-	assert false
+	mut refused := false
+	db.query("UPDATE objects SET compression = 'ZIP' WHERE size = 0") or { refused = true }
+	db.close()
+	assert refused
+	assert !os.exists(object_path(e.dest, empty_sha256))
+	assert e.object_folders() == [other[..2]]
+	assert os.read_file(os.join_path(e.restore_all('restored'), 'empty.txt'))! == ''
+
+	// A compressed chunk can be stored in the index (compression was too
+	// short for DEFLATE in version 1).
+	text := 'compress me '.repeat(300)
+	e.write('text.txt', text)
+	set_small_chunks(e.db, 4000)!
+	e.backup(30_000 * day - 1)
+	assert e.object('text.txt').get_string('COMPRESSION')! == 'DEFLATE'
+	assert os.read_file(os.join_path(e.restore_all('restored2'), 'text.txt'))! == text
 }
 
-fn test_new_index_matches_a_migrated_one() {
-	e := new_env('migrate_schema')
-	e.init([])
+fn test_new_index_is_made_by_the_migrations() {
+	assert migrations[0] == migration_1
+	e := new_env('new_index')
+	e.init_small_chunks(4000)
 	mut db := open_database(e.db)!
-	fresh := e.rows("SELECT table_name, column_name, data_type, is_nullable, column_default
-		FROM information_schema.columns WHERE table_name IN ('CONFIG', 'OBJECTS') ORDER BY table_name, ordinal_position").map(it.str())
-	fresh_checks := e.rows('SELECT constraint_name, check_clause FROM information_schema.check_constraints ORDER BY constraint_name').map(it.str())
+	assert index_version(mut db)! == schema_version
+	assert read_config(mut db, e.dest)!.small_chunks == 4000
 	db.close()
-
-	m := new_env('migrate_schema2')
-	os.mkdir_all(m.dest)!
-	db = vsql.open(db_file(m.dest))!
-	for statement in schema_v1 {
-		db.query(statement)!
-	}
-	db.query("INSERT INTO config (version, root, created) VALUES (1, '${m.src}', TIMESTAMP '2026-01-01 00:00:00')")!
-	db.close()
-	db = open_database(m.db)!
-	db.close()
-	assert m.rows("SELECT table_name, column_name, data_type, is_nullable, column_default
-		FROM information_schema.columns WHERE table_name IN ('CONFIG', 'OBJECTS') ORDER BY table_name, ordinal_position").map(it.str()) == fresh
-	assert m.rows('SELECT constraint_name, check_clause FROM information_schema.check_constraints ORDER BY constraint_name').map(it.str()) == fresh_checks
 }

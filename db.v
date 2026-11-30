@@ -4,39 +4,23 @@ import os
 import time
 import elliotchance.vsql.vsql
 
-// migrations upgrade an index one version at a time: migrations[0] upgrades
-// version 1 to 2, migrations[1] upgrades 2 to 3, and so on. Only ever append
-// to it. schema always creates the latest version, so a change to the
-// schema needs a migration that makes the same change to an existing index.
-//
-// Version 2 stores small chunks in the index: config.small_chunks and
-// objects.data are new, and objects can be DEFLATE. An existing backup gets
-// small_chunks 1, so only the empty chunk moves into the index (see
-// after_migration) and upgrading is quick.
+// An index is only ever made by running its migrations in order. A new index
+// starts empty (version 0) and runs every one of them, and an existing index
+// runs the ones it doesn't have yet, so every index of a version has exactly
+// the same tables however it got there. migrations[0] makes version 1,
+// migrations[1] upgrades version 1 to 2, and so on. Only ever append to it,
+// and never change a migration once it's released. To see the tables, read
+// the migrations in order.
 const migrations = [
-	[
-		'ALTER TABLE config ADD COLUMN small_chunks BIGINT DEFAULT 1 NOT NULL CHECK (small_chunks >= 1)',
-		'ALTER TABLE objects ADD COLUMN data BLOB',
-		'ALTER TABLE objects DROP CONSTRAINT OBJECTS_CHECK_1',
-		'ALTER TABLE objects ADD ${objects_check}',
-		"UPDATE objects SET data = X'' WHERE size = 0",
-	],
+	migration_1,
+	migration_2,
 ]
 
-// objects_check is the CHECK of objects: a chunk in the index (data isn't
-// NULL) is NONE or DEFLATE, and a chunk on disk is NONE or ZIP.
-const objects_check = "CHECK (compression IN ('NONE', 'ZIP', 'DEFLATE')
-		AND (compression <> 'ZIP' OR data IS NULL)
-		AND (compression <> 'DEFLATE' OR data IS NOT NULL))"
-
-// default_small_chunks is the small_chunks of a new backup: chunks smaller
-// than a typical disk block, which would waste most of it as a file.
-const default_small_chunks = i64(4096)
-
 // schema_version is the version of the index this amber reads and writes.
-const schema_version = migrations.len + 1
+const schema_version = migrations.len
 
-const schema = [
+// migration_1 makes the index as amber v1.0 made it.
+const migration_1 = [
 	// version is the schema_version that wrote this index (see migrations).
 	// max_versions is the most previous versions of each path that are kept.
 	// max_size is the most bytes the stored objects can use; to stay under
@@ -47,8 +31,7 @@ const schema = [
 	// is, so the folder can be moved or mounted somewhere else. root is the
 	// absolute path of the folder that's backed up. Every path in files and
 	// patterns is relative to it, so changing it is all it takes when the
-	// files move. small_chunks is the size that chunks must be smaller than
-	// to be stored in the index (objects.data) rather than as files.
+	// files move.
 	'CREATE TABLE config (
 		version INTEGER NOT NULL,
 		root VARCHAR(4096) NOT NULL,
@@ -56,8 +39,7 @@ const schema = [
 		max_versions INTEGER CHECK (max_versions >= 0),
 		min_versions INTEGER CHECK (min_versions >= 0),
 		max_size BIGINT CHECK (max_size >= 0),
-		keep_deleted INTEGER CHECK (keep_deleted >= 0),
-		small_chunks BIGINT DEFAULT 1 NOT NULL CHECK (small_chunks >= 1)
+		keep_deleted INTEGER CHECK (keep_deleted >= 0)
 	)',
 	// no_compress is patterns of files whose chunks are stored as is, matched
 	// like excludes but ignoring case. Changing it only affects new chunks.
@@ -74,21 +56,15 @@ const schema = [
 		glob VARCHAR(4096) NOT NULL,
 		seq INTEGER DEFAULT 0 NOT NULL
 	)",
-	// objects holds one row for each chunk, where sha256 is the hash of the
-	// chunk's original bytes. A chunk is stored in data when it's smaller
-	// than small_chunks, otherwise data is NULL and it's a file in the backup
-	// folder at AB/CD/SHA256. size is the chunk's original size and
-	// stored_size the size of what's stored. compression is NONE (as is), ZIP
-	// (a file that's a ZIP archive with one entry) or DEFLATE (raw deflate,
-	// only in data, since a ZIP wrapper costs more than a small chunk saves).
+	// objects holds one row for each chunk stored in the backup folder, at
+	// AB/CD/SHA256, where sha256 is the hash of the chunk's original bytes.
+	// size is the chunk's original size and stored_size its size on disk.
 	// Chunks are shared by every file (and version) that contains them.
 	"CREATE TABLE objects (
 		sha256 VARCHAR(64) NOT NULL PRIMARY KEY,
 		size BIGINT NOT NULL,
 		stored_size BIGINT NOT NULL,
-		compression VARCHAR(7) NOT NULL,
-		data BLOB,
-		${objects_check}
+		compression VARCHAR(4) NOT NULL CHECK (compression IN ('NONE', 'ZIP'))
 	)",
 	// parts lists the chunks of a file made of more than one chunk, in order.
 	// A manifest is the SHA-256 of its chunks' hashes (as hex, one after the
@@ -119,6 +95,29 @@ const schema = [
 		UNIQUE (path, version)
 	)',
 ]
+
+// migration_2 stores small chunks in the index. config.small_chunks is the
+// size that chunks must be smaller than to be stored in objects.data rather
+// than as files (at AB/CD/SHA256). A chunk file has a NULL data. compression
+// can now also be DEFLATE (raw deflate, only in data, since a ZIP wrapper
+// costs more than a small chunk saves), and ZIP is only for files. An
+// existing backup gets small_chunks 1, so only the empty chunk moves into the
+// index (see after_migration) and upgrading is quick. A new one is set to
+// default_small_chunks by init.
+const migration_2 = [
+	'ALTER TABLE config ADD COLUMN small_chunks BIGINT DEFAULT 1 NOT NULL CHECK (small_chunks >= 1)',
+	'ALTER TABLE objects ADD COLUMN data BLOB',
+	'ALTER TABLE objects ALTER COLUMN compression SET DATA TYPE VARCHAR(7)',
+	'ALTER TABLE objects DROP CONSTRAINT OBJECTS_CHECK_1',
+	"ALTER TABLE objects ADD CHECK (compression IN ('NONE', 'ZIP', 'DEFLATE')
+		AND (compression <> 'ZIP' OR data IS NULL)
+		AND (compression <> 'DEFLATE' OR data IS NOT NULL))",
+	"UPDATE objects SET data = X'' WHERE size = 0",
+]
+
+// default_small_chunks is the small_chunks of a new backup: chunks smaller
+// than a typical disk block, which would waste most of it as a file.
+const default_small_chunks = i64(4096)
 
 // unlimited is the value of Config.max_versions and Config.max_size when
 // there's no limit (NULL in the database).
@@ -187,6 +186,9 @@ fn create_database(b Backup, config Config) ! {
 	}
 }
 
+// write_schema makes a new index the same way an existing one is upgraded:
+// migration_1 with the config row as version 1 had it, then every other
+// migration. The settings that later versions added are set at the end.
 fn write_schema(path string, config Config) ! {
 	mut db := vsql.open(path)!
 	defer {
@@ -194,29 +196,35 @@ fn write_schema(path string, config Config) ! {
 	}
 
 	db.query('START TRANSACTION')!
-	for statement in schema {
+	for statement in migration_1 {
 		db.query(statement)!
 	}
-
 	mut stmt := db.prepare('INSERT INTO config
-		(version, root, created, max_versions, min_versions, max_size, keep_deleted, small_chunks)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)')!
+		(version, root, created, max_versions, min_versions, max_size, keep_deleted)
+		VALUES (1, ?, ?, ?, ?, ?, ?)')!
 	stmt.query({
-		'?1': vsql.new_integer_value(schema_version)
-		'?2': vsql.new_varchar_value(config.root)
-		'?3': vsql.new_timestamp_value(us_to_timestamp(config.created))!
-		'?4': limit_value(config.max_versions, .integer)
-		'?5': limit_value(config.min_versions, .integer)
-		'?6': limit_value(config.max_size, .bigint)
-		'?7': limit_value(config.keep_deleted, .integer)
-		'?8': vsql.new_bigint_value(config.small_chunks)
+		'?1': vsql.new_varchar_value(config.root)
+		'?2': vsql.new_timestamp_value(us_to_timestamp(config.created))!
+		'?3': limit_value(config.max_versions, .integer)
+		'?4': limit_value(config.min_versions, .integer)
+		'?5': limit_value(config.max_size, .bigint)
+		'?6': limit_value(config.keep_deleted, .integer)
 	})!
-
 	add_no_compress_rows(mut db, config.no_compress)!
-
 	add_patterns(mut db, 'include', config.includes)!
 	add_patterns(mut db, 'exclude', config.excludes)!
 	db.query('COMMIT')!
+
+	// There's nothing outside the index yet, so after_migration has nothing
+	// to do.
+	for version := 1; version < schema_version; version++ {
+		migrate_step(mut db, version)!
+	}
+
+	mut small := db.prepare('UPDATE config SET small_chunks = ?')!
+	small.query({
+		'?1': vsql.new_bigint_value(config.small_chunks)
+	})!
 }
 
 fn open_database(b Backup) !&vsql.Connection {
@@ -285,9 +293,11 @@ fn index_version(mut db vsql.Connection) !int {
 	return error('the index has no config')
 }
 
+// migrate_step upgrades an index from version to version + 1, in one
+// transaction.
 fn migrate_step(mut db vsql.Connection, from int) ! {
 	db.query('START TRANSACTION')!
-	for statement in migrations[from - 1] {
+	for statement in migrations[from] {
 		db.query(statement)!
 	}
 	mut stmt := db.prepare('UPDATE config SET version = ?')!
