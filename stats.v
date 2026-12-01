@@ -46,7 +46,8 @@ fn stats(b Backup, now i64) ![]string {
 	// The average is of what was actually stored, before compression. Small
 	// files are one chunk each, so it's often much smaller than avg_chunk.
 	average := if objects == 0 { '' } else { ', ${human_size(original / objects)} average' }
-	lines << 'Chunks:         ${objects} (${zipped} zipped${average})'
+	lines << 'Chunks:         ${objects} (${zipped} compressed${average})'
+	lines << 'In the index:   ${totals.in_index} chunks (${human_size(totals.in_index_stored)} stored)'
 	lines << 'Original size:  ${human_size(original)}'
 	mut stored_line := 'Stored size:    ${human_size(stored)}'
 	if original > 0 {
@@ -82,14 +83,16 @@ fn human_size(n i64) string {
 
 struct IndexTotals {
 mut:
-	versions i64
-	runs     i64
-	first    i64
-	last     i64
-	objects  i64
-	original i64
-	stored   i64
-	zipped   i64
+	versions        i64
+	runs            i64
+	first           i64
+	last            i64
+	objects         i64
+	original        i64
+	stored          i64
+	zipped          i64
+	in_index        i64 // chunks stored in the index rather than as files
+	in_index_stored i64
 }
 
 fn index_totals(mut db vsql.Connection) !IndexTotals {
@@ -105,12 +108,16 @@ fn index_totals(mut db vsql.Connection) !IndexTotals {
 	}
 	for row in db.query("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS original,
 		COALESCE(SUM(stored_size), 0) AS stored,
-		COALESCE(SUM(CASE WHEN compression = 'ZIP' THEN 1 ELSE 0 END), 0) AS zipped
+		COALESCE(SUM(CASE WHEN compression = 'NONE' THEN 0 ELSE 1 END), 0) AS zipped,
+		COALESCE(SUM(CASE WHEN data IS NULL THEN 0 ELSE 1 END), 0) AS in_index,
+		COALESCE(SUM(CASE WHEN data IS NULL THEN 0 ELSE stored_size END), 0) AS in_index_stored
 		FROM objects")! {
 		t.objects = row.get('N')!.int_value()
 		t.original = row.get('ORIGINAL')!.int_value()
 		t.stored = row.get('STORED')!.int_value()
 		t.zipped = row.get('ZIPPED')!.int_value()
+		t.in_index = row.get('IN_INDEX')!.int_value()
+		t.in_index_stored = row.get('IN_INDEX_STORED')!.int_value()
 	}
 	return t
 }

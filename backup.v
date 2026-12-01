@@ -33,8 +33,9 @@ fn backup(b Backup, now i64, log fn (string)) !BackupStats {
 	mut manifests := known_manifests(mut db)!
 	mut total := stored_total(mut db)!
 	opts := StoreOptions{
-		blksize:     block_size(config.dir)
-		no_compress: config.no_compress
+		blksize:      block_size(config.dir)
+		no_compress:  config.no_compress
+		small_chunks: config.small_chunks
 	}
 
 	walker := new_walker(config)
@@ -74,12 +75,16 @@ fn backup(b Backup, now i64, log fn (string)) !BackupStats {
 			continue
 		}
 
-		// Each file is one transaction: its new chunks are written first, then
-		// its rows are committed together. If backup is killed, the index never
-		// points at a missing chunk. The chunks of at most one file can be left
-		// without rows, and the next backup records them.
+		// Each file is one transaction: its new chunk files are written first,
+		// then its rows (and the chunks stored in the index) are committed
+		// together. If backup is killed, the index never points at a missing
+		// chunk. The chunk files of at most one file can be left without rows,
+		// and the next backup records them.
 		room := if config.max_size == unlimited { unlimited } else { config.max_size - total }
-		file := store_file(walker.abs(path), path, config.dir, objects, room, opts) or {
+		w.begin() or { return at(.write_index, err) }
+		file := store_file(walker.abs(path), path, config.dir, objects, room, opts, mut
+			w) or {
+			w.rollback()
 			if err is StageError && err.stage == .read_source {
 				log('skipped  ${path}: ${err.msg()}')
 				result.skipped++
@@ -92,11 +97,20 @@ fn backup(b Backup, now i64, log fn (string)) !BackupStats {
 		}
 
 		new_manifest := file.manifest != '' && file.manifest !in manifests
-		w.add_file(path, prev.version + 1, st, file, new_manifest) or {
+		w.finish_file(path, prev.version + 1, st, file, new_manifest) or {
+			for o in file.new_objects {
+				if !o.in_index {
+					remove_object(config.dir, o.sha)
+				}
+			}
 			return at(.write_index, err)
 		}
 		for o in file.new_objects {
-			objects[o.sha] = o.compression
+			objects[o.sha] = StoredObject{
+				size:        o.size
+				compression: o.compression
+				in_index:    o.in_index
+			}
 			total += o.stored_size
 		}
 		if new_manifest {
@@ -156,6 +170,7 @@ struct NewObject {
 	size        i64
 	stored_size i64
 	compression string
+	in_index    bool // inserted into the index, not written as a file
 }
 
 // StoredFile is a file whose chunks are all in the backup folder, but which
@@ -173,19 +188,22 @@ mut:
 // stored yet is written, and the whole file is hashed. objects is every chunk
 // already in the index, and room is how many more bytes can be stored. If
 // anything fails, the chunks it wrote are removed again (no row refers to
-// them yet).
-fn store_file(path string, name string, dir string, objects map[string]string, room i64, opts StoreOptions) !StoredFile {
+// them yet). Chunks that are stored in the index are inserted with w, in the
+// file's transaction, which the caller rolls back on an error.
+fn store_file(path string, name string, dir string, objects map[string]StoredObject, room i64, opts StoreOptions, mut w IndexWriter) !StoredFile {
 	mut file := StoredFile{}
-	store_chunks(path, name, dir, objects, room, opts, mut file) or {
+	store_chunks(path, name, dir, objects, room, opts, mut w, mut file) or {
 		for o in file.new_objects {
-			remove_object(dir, o.sha)
+			if !o.in_index {
+				remove_object(dir, o.sha)
+			}
 		}
 		return err
 	}
 	return file
 }
 
-fn store_chunks(path string, name string, dir string, objects map[string]string, room i64, opts StoreOptions, mut file StoredFile) ! {
+fn store_chunks(path string, name string, dir string, objects map[string]StoredObject, room i64, opts StoreOptions, mut w IndexWriter, mut file StoredFile) ! {
 	mut c := new_chunker(path) or { return at(.read_source, err) }
 	defer {
 		c.close()
@@ -208,14 +226,20 @@ fn store_chunks(path string, name string, dir string, objects map[string]string,
 			return at(.compress, err)
 		}
 		check_room(name, file.new_bytes + data.len, room)!
-		write_object(dir, sha, data)!
-		written[sha] = true
-		file.new_objects << NewObject{
+		o := NewObject{
 			sha:         sha
 			size:        chunk.len
 			stored_size: data.len
 			compression: compression
+			in_index:    in_index(chunk.len, opts.small_chunks)
 		}
+		if o.in_index {
+			w.insert_object(o, data) or { return at(.write_index, err) }
+		} else {
+			write_object(dir, sha, data)!
+		}
+		written[sha] = true
+		file.new_objects << o
 		file.new_bytes += data.len
 	}
 
@@ -249,7 +273,7 @@ fn new_index_writer(mut db vsql.Connection, now i64) !IndexWriter {
 		insert_deleted: db.prepare('INSERT INTO files
 			(path, version, deleted, backed_up) VALUES (?, ?, TRUE, ?)')!
 		insert_object:  db.prepare('INSERT INTO objects
-			(sha256, size, stored_size, compression) VALUES (?, ?, ?, ?)')!
+			(sha256, size, stored_size, compression, data) VALUES (?, ?, ?, ?, ?)')!
 		insert_part:    db.prepare('INSERT INTO parts (manifest, seq, sha256) VALUES (?, ?, ?)')!
 	}
 }
@@ -262,25 +286,40 @@ fn (mut w IndexWriter) commit() ! {
 	w.db.query('COMMIT')!
 }
 
-// add_file records a new version of path, with its new chunks and manifest,
-// in one transaction.
-fn (mut w IndexWriter) add_file(path string, version int, st FileStat, file StoredFile, new_manifest bool) ! {
-	w.begin()!
+fn (mut w IndexWriter) rollback() {
+	w.db.query('ROLLBACK') or {}
+}
+
+// finish_file records a new version of path, with its new chunk files and
+// manifest, and commits the transaction that store_file started.
+fn (mut w IndexWriter) finish_file(path string, version int, st FileStat, file StoredFile, new_manifest bool) ! {
 	w.write_file(path, version, st, file, new_manifest) or {
-		w.db.query('ROLLBACK') or {}
+		w.rollback()
 		return err
 	}
-	w.commit()!
+	w.commit() or {
+		w.rollback()
+		return err
+	}
+}
+
+// insert_object adds a chunk. data is what's stored in the index for a chunk
+// in the index, and none for a chunk file.
+fn (mut w IndexWriter) insert_object(o NewObject, data ?[]u8) ! {
+	w.insert_object.query({
+		'?1': vsql.new_varchar_value(o.sha)
+		'?2': vsql.new_bigint_value(o.size)
+		'?3': vsql.new_bigint_value(o.stored_size)
+		'?4': vsql.new_varchar_value(o.compression)
+		'?5': blob_value(data)
+	})!
 }
 
 fn (mut w IndexWriter) write_file(path string, version int, st FileStat, file StoredFile, new_manifest bool) ! {
 	for o in file.new_objects {
-		w.insert_object.query({
-			'?1': vsql.new_varchar_value(o.sha)
-			'?2': vsql.new_bigint_value(o.size)
-			'?3': vsql.new_bigint_value(o.stored_size)
-			'?4': vsql.new_varchar_value(o.compression)
-		})!
+		if !o.in_index {
+			w.insert_object(o, none)!
+		}
 	}
 	if new_manifest {
 		for i, sha in file.chunks {

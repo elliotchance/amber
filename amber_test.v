@@ -30,9 +30,11 @@ fn new_env(name string) Env {
 }
 
 fn (e Env) init(excludes []string) {
+	// Only the empty chunk is in the index, so most tests see chunk files.
 	create_database(e.db, Config{
-		root:     e.src
-		excludes: excludes
+		root:         e.src
+		excludes:     excludes
+		small_chunks: 1
 	}) or { panic(err) }
 }
 
@@ -274,7 +276,7 @@ fn test_stats() {
 	assert 'Files:          1 (120.0 KB)' in lines
 	assert 'Deleted files:  1' in lines
 	assert 'Versions:       3' in lines
-	assert 'Chunks:         2 (1 zipped, 60.0 KB average)' in lines
+	assert 'Chunks:         2 (1 compressed, 60.0 KB average)' in lines
 }
 
 fn test_human_size() {
@@ -1085,8 +1087,8 @@ fn test_clean_path() {
 	check_pattern('exclude', '/') or { assert exit_code(err) == 2 }
 }
 
-fn test_schema_version_is_1() {
-	assert schema_version == 1
+fn test_schema_version_is_2() {
+	assert schema_version == 2
 }
 
 fn test_index_outside_backup_folder() {
@@ -1199,4 +1201,214 @@ fn test_is_release() {
 
 fn test_release_platform() {
 	assert release_platform() in ['linux-x86-64', 'linux-arm64', 'macos-x86-64', 'macos-arm64']
+}
+
+fn (e Env) init_small_chunks(n i64) {
+	create_database(e.db, Config{
+		root:         e.src
+		small_chunks: n
+	}) or { panic(err) }
+}
+
+fn (e Env) object(name string) vsql.Row {
+	rows := e.rows("SELECT o.sha256, o.size, o.stored_size, o.compression, o.data IS NULL AS on_disk
+		FROM objects o JOIN files f ON f.sha256 = o.sha256 WHERE f.path = '${name}'")
+	assert rows.len == 1, name
+	return rows[0]
+}
+
+fn (e Env) restore_all(name string) string {
+	target := os.join_path(e.root, name)
+	restore(e.db, '.', target, now_us(), fn (_ string) {}) or { panic(err) }
+	return target
+}
+
+fn now_us() i64 {
+	return 30_000 * day // 2052, after every backup in the tests
+}
+
+// object_folders is the AB folders in the backup folder.
+fn (e Env) object_folders() []string {
+	return (os.ls(e.dest) or { [] }).filter(it.len == 2 && os.is_dir(os.join_path(e.dest, it)))
+}
+
+fn test_small_chunks_are_stored_in_the_index() {
+	e := new_env('small_chunks')
+	e.init_small_chunks(4000)
+	e.write('empty.txt', '')
+	e.write('tiny.txt', 'tiny')
+	e.write('text.txt', 'compress me '.repeat(300)) // 3600 bytes
+	e.write('text.mp3', 'compress me '.repeat(300) + '!')
+	big := random_bytes(10_000, 3).bytestr()
+	e.write('big.bin', big)
+	e.backup(1 * day)
+
+	for name in ['empty.txt', 'tiny.txt', 'text.txt', 'text.mp3'] {
+		assert e.object(name).get_bool('ON_DISK')! == .is_false, name
+	}
+	assert e.object('empty.txt').get('STORED_SIZE')!.int_value() == 0
+	assert e.object('tiny.txt').get_string('COMPRESSION')! == 'NONE'
+	// Compressed even though it's smaller than a block, without a ZIP
+	// wrapper.
+	text := e.object('text.txt')
+	assert text.get_string('COMPRESSION')! == 'DEFLATE'
+	assert text.get('STORED_SIZE')!.int_value() < 100
+	assert e.object('text.mp3').get_string('COMPRESSION')! == 'NONE'
+	assert e.object('big.bin').get_bool('ON_DISK')! == .is_true
+	assert e.objects_on_disk() == [e.object('big.bin').get_string('SHA256')!]
+
+	assert fsck(e.db, true, fn (_ string) {})!.problems == []
+	target := e.restore_all('restored')
+	assert os.read_file(os.join_path(target, 'empty.txt'))! == ''
+	assert os.read_file(os.join_path(target, 'tiny.txt'))! == 'tiny'
+	assert os.read_file(os.join_path(target, 'text.txt'))! == 'compress me '.repeat(300)
+	assert os.read_file(os.join_path(target, 'big.bin'))! == big
+
+	mut in_index := i64(0)
+	for row in e.rows('SELECT stored_size FROM objects WHERE data IS NOT NULL') {
+		in_index += row.get('STORED_SIZE')!.int_value()
+	}
+	lines := stats(e.db, 2 * day)!
+	assert 'In the index:   4 chunks (${human_size(in_index)} stored)' in lines
+	assert 'Small chunks:   4K' in lines
+}
+
+fn test_cleanup_moves_chunks_into_and_out_of_the_index() {
+	e := new_env('move_chunks')
+	e.init([])
+	zipped := 'compress me '.repeat(1000) // a ZIP file, since it's over a block
+	e.write('a.txt', zipped)
+	e.write('b.bin', random_bytes(3000, 5).bytestr())
+	e.write('c.txt', '')
+	e.backup(1 * day)
+	assert e.objects_on_disk().len == 2
+	zip_size := e.object('a.txt').get('STORED_SIZE')!.int_value()
+
+	// Into the index: the ZIP wrapper is removed, the bytes stay the same,
+	// and the emptied folders are removed.
+	set_small_chunks(e.db, 1 * mb)!
+	mut result := cleanup(e.db, 2 * day, false, fn (_ string) {})!
+	assert result.moves.into_index == 2
+	assert result.moves.out == 0
+	assert e.objects_on_disk() == []
+	assert e.object_folders() == []
+	a := e.object('a.txt')
+	assert a.get_string('COMPRESSION')! == 'DEFLATE'
+	assert a.get('STORED_SIZE')!.int_value() < zip_size
+	assert e.object('b.bin').get_string('COMPRESSION')! == 'NONE'
+	assert fsck(e.db, true, fn (_ string) {})!.problems == []
+	assert os.read_file(os.join_path(e.restore_all('in'), 'a.txt'))! == zipped
+
+	// Nothing more to move.
+	result = cleanup(e.db, 2 * day, false, fn (_ string) {})!
+	assert result.moves.into_index + result.moves.out == 0
+
+	// And back out: DEFLATE is a ZIP file again, which unzip can read.
+	set_small_chunks(e.db, 1)!
+	result = cleanup(e.db, 3 * day, false, fn (_ string) {})!
+	assert result.moves.out == 2
+	assert e.objects_on_disk().len == 2
+	a2 := e.object('a.txt')
+	assert a2.get_string('COMPRESSION')! == 'ZIP'
+	assert a2.get('STORED_SIZE')!.int_value() == zip_size
+	assert os.execute('unzip -p ${object_path(e.dest, a2.get_string('SHA256')!)}').output == zipped
+	assert e.object('c.txt').get_bool('ON_DISK')! == .is_false
+	assert fsck(e.db, true, fn (_ string) {})!.problems == []
+	assert os.read_file(os.join_path(e.restore_all('out'), 'a.txt'))! == zipped
+}
+
+fn test_leftover_chunk_file_is_reported_and_removed() {
+	e := new_env('leftover')
+	e.init_small_chunks(4000)
+	e.write('a.txt', 'small')
+	e.backup(1 * day)
+	sha := e.object('a.txt').get_string('SHA256')!
+	// As if cleanup was killed after moving it into the index.
+	path := object_path(e.dest, sha)
+	os.mkdir_all(os.dir(path))!
+	os.write_file(path, 'small')!
+
+	problems := fsck(e.db, false, fn (_ string) {})!.problems
+	assert problems.len == 1, problems.str()
+	assert problems[0].contains('leftover copy')
+	result := cleanup(e.db, 2 * day, false, fn (_ string) {})!
+	assert result.moves.leftovers == 1
+	assert !os.exists(path)
+	assert e.object_folders() == []
+	assert fsck(e.db, false, fn (_ string) {})!.problems == []
+}
+
+fn test_parse_small_chunks() {
+	assert parse_small_chunks('4K')! == 4000
+	assert parse_small_chunks('1')! == 1
+	assert parse_small_chunks('1G')! == 1 * gb
+	for bad in ['0', '0.1', 'unlimited', 'x', ''] {
+		parse_small_chunks(bad) or {
+			assert exit_code(err) == 2
+			assert err.msg().contains('at least 1')
+			continue
+		}
+		assert false, bad
+	}
+	assert format_max_size(default_small_chunks) == '4096'
+}
+
+fn test_migrate_from_version_1() {
+	e := new_env('migrate')
+	os.mkdir_all(e.dest)!
+	other := sha256.sum('x'.bytes()).hex()
+	mut db := vsql.open(db_file(e.dest))!
+	for statement in migration_1 {
+		db.query(statement)!
+	}
+	db.query("INSERT INTO config (version, root, created) VALUES (1, '${e.src}', TIMESTAMP '2026-01-01 00:00:00')")!
+	db.query("INSERT INTO objects VALUES ('${empty_sha256}', 0, 0, 'NONE')")!
+	db.query("INSERT INTO objects VALUES ('${other}', 1, 1, 'NONE')")!
+	db.query("INSERT INTO files (path, version, size, modified, sha256, deleted, backed_up)
+		VALUES ('empty.txt', 1, 0, TIMESTAMP '2026-01-01 00:00:00', '${empty_sha256}', FALSE, TIMESTAMP '2026-01-01 00:00:00')")!
+	db.query("INSERT INTO files (path, version, size, modified, sha256, deleted, backed_up)
+		VALUES ('x.txt', 1, 1, TIMESTAMP '2026-01-01 00:00:00', '${other}', FALSE, TIMESTAMP '2026-01-01 00:00:00')")!
+	db.close()
+	for sha, data in {
+		empty_sha256: ''
+		other:        'x'
+	} {
+		os.mkdir_all(os.dir(object_path(e.dest, sha)))!
+		os.write_file(object_path(e.dest, sha), data)!
+	}
+
+	db = open_database(e.db)!
+	assert index_version(mut db)! == 2
+	config := read_config(mut db, e.dest)!
+	assert config.small_chunks == 1
+	objects := known_objects(mut db)!
+	assert objects[empty_sha256].in_index
+	assert !objects[other].in_index
+	// The CHECK of the new schema is there: ZIP is never in the index.
+	mut refused := false
+	db.query("UPDATE objects SET compression = 'ZIP' WHERE size = 0") or { refused = true }
+	db.close()
+	assert refused
+	assert !os.exists(object_path(e.dest, empty_sha256))
+	assert e.object_folders() == [other[..2]]
+	assert os.read_file(os.join_path(e.restore_all('restored'), 'empty.txt'))! == ''
+
+	// A compressed chunk can be stored in the index (compression was too
+	// short for DEFLATE in version 1).
+	text := 'compress me '.repeat(300)
+	e.write('text.txt', text)
+	set_small_chunks(e.db, 4000)!
+	e.backup(30_000 * day - 1)
+	assert e.object('text.txt').get_string('COMPRESSION')! == 'DEFLATE'
+	assert os.read_file(os.join_path(e.restore_all('restored2'), 'text.txt'))! == text
+}
+
+fn test_new_index_is_made_by_the_migrations() {
+	assert migrations[0] == migration_1
+	e := new_env('new_index')
+	e.init_small_chunks(4000)
+	mut db := open_database(e.db)!
+	assert index_version(mut db)! == schema_version
+	assert read_config(mut db, e.dest)!.small_chunks == 4000
+	db.close()
 }

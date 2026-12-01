@@ -4,16 +4,23 @@ import os
 import time
 import elliotchance.vsql.vsql
 
-// migrations upgrade an index one version at a time: migrations[0] upgrades
-// version 1 to 2, migrations[1] upgrades 2 to 3, and so on. Only ever append
-// to it. schema always creates the latest version, so a change to the
-// schema needs a migration that makes the same change to an existing index.
-const migrations = [][]string{}
+// An index is only ever made by running its migrations in order. A new index
+// starts empty (version 0) and runs every one of them, and an existing index
+// runs the ones it doesn't have yet, so every index of a version has exactly
+// the same tables however it got there. migrations[0] makes version 1,
+// migrations[1] upgrades version 1 to 2, and so on. Only ever append to it,
+// and never change a migration once it's released. To see the tables, read
+// the migrations in order.
+const migrations = [
+	migration_1,
+	migration_2,
+]
 
 // schema_version is the version of the index this amber reads and writes.
-const schema_version = migrations.len + 1
+const schema_version = migrations.len
 
-const schema = [
+// migration_1 makes the index as amber v1.0 made it.
+const migration_1 = [
 	// version is the schema_version that wrote this index (see migrations).
 	// max_versions is the most previous versions of each path that are kept.
 	// max_size is the most bytes the stored objects can use; to stay under
@@ -89,6 +96,29 @@ const schema = [
 	)',
 ]
 
+// migration_2 stores small chunks in the index. config.small_chunks is the
+// size that chunks must be smaller than to be stored in objects.data rather
+// than as files (at AB/CD/SHA256). A chunk file has a NULL data. compression
+// can now also be DEFLATE (raw deflate, only in data, since a ZIP wrapper
+// costs more than a small chunk saves), and ZIP is only for files. An
+// existing backup gets small_chunks 1, so only the empty chunk moves into the
+// index (see after_migration) and upgrading is quick. A new one is set to
+// default_small_chunks by init.
+const migration_2 = [
+	'ALTER TABLE config ADD COLUMN small_chunks BIGINT DEFAULT 1 NOT NULL CHECK (small_chunks >= 1)',
+	'ALTER TABLE objects ADD COLUMN data BLOB',
+	'ALTER TABLE objects ALTER COLUMN compression SET DATA TYPE VARCHAR(7)',
+	'ALTER TABLE objects DROP CONSTRAINT OBJECTS_CHECK_1',
+	"ALTER TABLE objects ADD CHECK (compression IN ('NONE', 'ZIP', 'DEFLATE')
+		AND (compression <> 'ZIP' OR data IS NULL)
+		AND (compression <> 'DEFLATE' OR data IS NOT NULL))",
+	"UPDATE objects SET data = X'' WHERE size = 0",
+]
+
+// default_small_chunks is the small_chunks of a new backup: chunks smaller
+// than a typical disk block, which would waste most of it as a file.
+const default_small_chunks = i64(4096)
+
 // unlimited is the value of Config.max_versions and Config.max_size when
 // there's no limit (NULL in the database).
 const unlimited = i64(-1)
@@ -104,6 +134,7 @@ struct Config {
 	max_size     i64      = unlimited
 	keep_deleted i64      = unlimited // days
 	no_compress  []string = default_no_compress
+	small_chunks i64      = default_small_chunks
 }
 
 // FileVersion is the latest row of a path in files.
@@ -155,6 +186,9 @@ fn create_database(b Backup, config Config) ! {
 	}
 }
 
+// write_schema makes a new index the same way an existing one is upgraded:
+// migration_1 with the config row as version 1 had it, then every other
+// migration. The settings that later versions added are set at the end.
 fn write_schema(path string, config Config) ! {
 	mut db := vsql.open(path)!
 	defer {
@@ -162,27 +196,35 @@ fn write_schema(path string, config Config) ! {
 	}
 
 	db.query('START TRANSACTION')!
-	for statement in schema {
+	for statement in migration_1 {
 		db.query(statement)!
 	}
-
 	mut stmt := db.prepare('INSERT INTO config
-		(version, root, created, max_versions, min_versions, max_size, keep_deleted) VALUES (?, ?, ?, ?, ?, ?, ?)')!
+		(version, root, created, max_versions, min_versions, max_size, keep_deleted)
+		VALUES (1, ?, ?, ?, ?, ?, ?)')!
 	stmt.query({
-		'?1': vsql.new_integer_value(schema_version)
-		'?2': vsql.new_varchar_value(config.root)
-		'?3': vsql.new_timestamp_value(us_to_timestamp(config.created))!
-		'?4': limit_value(config.max_versions, .integer)
-		'?5': limit_value(config.min_versions, .integer)
-		'?6': limit_value(config.max_size, .bigint)
-		'?7': limit_value(config.keep_deleted, .integer)
+		'?1': vsql.new_varchar_value(config.root)
+		'?2': vsql.new_timestamp_value(us_to_timestamp(config.created))!
+		'?3': limit_value(config.max_versions, .integer)
+		'?4': limit_value(config.min_versions, .integer)
+		'?5': limit_value(config.max_size, .bigint)
+		'?6': limit_value(config.keep_deleted, .integer)
 	})!
-
 	add_no_compress_rows(mut db, config.no_compress)!
-
 	add_patterns(mut db, 'include', config.includes)!
 	add_patterns(mut db, 'exclude', config.excludes)!
 	db.query('COMMIT')!
+
+	// There's nothing outside the index yet, so after_migration has nothing
+	// to do.
+	for version := 1; version < schema_version; version++ {
+		migrate_step(mut db, version)!
+	}
+
+	mut small := db.prepare('UPDATE config SET small_chunks = ?')!
+	small.query({
+		'?1': vsql.new_bigint_value(config.small_chunks)
+	})!
 }
 
 fn open_database(b Backup) !&vsql.Connection {
@@ -196,7 +238,7 @@ fn open_database(b Backup) !&vsql.Connection {
 		return stage_error(.index_missing, 'backup folder ${b.dir} does not exist')
 	}
 	mut db := vsql.open(b.index) or { return at(.open_index, err) }
-	migrate(mut db, b.dir) or {
+	migrate(mut db, b) or {
 		db.close()
 		return err
 	}
@@ -207,7 +249,8 @@ fn open_database(b Backup) !&vsql.Connection {
 // step runs in its own transaction with the version bump, so a failure leaves
 // the index at the last version that completed. An index made by a newer
 // amber is refused, because this one can't know what it means.
-fn migrate(mut db vsql.Connection, dir string) ! {
+fn migrate(mut db vsql.Connection, b Backup) ! {
+	dir := b.dir
 	mut version := index_version(mut db) or { return at(.open_index, err) }
 	if version > schema_version {
 		return stage_error(.index_newer, '${dir} was made by a newer amber (index version ${version}, this amber reads up to ${schema_version}), upgrade amber to use it')
@@ -218,8 +261,30 @@ fn migrate(mut db vsql.Connection, dir string) ! {
 			return stage_error(.write_index, 'upgrading ${dir} from index version ${version} to ${version + 1}: ${err.msg()}')
 		}
 		version++
+		after_migration(b, version)
 	}
 }
+
+// after_migration does what a migration to version needs outside the index,
+// once it's committed. It's safe to do again, so a crash before it finishes
+// only leaves something for fsck to report and cleanup to tidy up.
+fn after_migration(b Backup, version int) {
+	if version == 2 {
+		// The empty chunk is in the index now (it's the only chunk of size 0).
+		remove_object(b.dir, empty_sha256)
+		mut d := ['--dir', shell_quote(b.dir)]
+		if b.index != db_file(b.dir) {
+			d << ['--file', shell_quote(b.index)]
+		}
+		eprintln('upgraded ${b.dir} from index version 1 to 2
+small chunks are 1 byte (only empty files are stored in the index), new backups use ${format_max_size(default_small_chunks)}, to match:
+  amber config ${d.join(' ')} --small-chunks ${format_max_size(default_small_chunks)}
+  amber cleanup ${d.join(' ')}')
+	}
+}
+
+// empty_sha256 is the SHA-256 of no bytes, the hash of an empty file.
+const empty_sha256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 
 fn index_version(mut db vsql.Connection) !int {
 	for row in db.query('SELECT version FROM config')! {
@@ -228,9 +293,11 @@ fn index_version(mut db vsql.Connection) !int {
 	return error('the index has no config')
 }
 
+// migrate_step upgrades an index from version to version + 1, in one
+// transaction.
 fn migrate_step(mut db vsql.Connection, from int) ! {
 	db.query('START TRANSACTION')!
-	for statement in migrations[from - 1] {
+	for statement in migrations[from] {
 		db.query(statement)!
 	}
 	mut stmt := db.prepare('UPDATE config SET version = ?')!
@@ -251,8 +318,10 @@ fn read_config_rows(mut db vsql.Connection, dir string) !Config {
 	mut min_versions := unlimited
 	mut root := ''
 	mut created := i64(0)
-	for row in db.query('SELECT root, created, max_versions, min_versions, max_size, keep_deleted FROM config')! {
+	mut small_chunks := i64(1)
+	for row in db.query('SELECT root, created, max_versions, min_versions, max_size, keep_deleted, small_chunks FROM config')! {
 		root = row.get_string('ROOT')!
+		small_chunks = row.get('SMALL_CHUNKS')!.int_value()
 		created = time_to_us(row.get('CREATED')!.time_value().t)
 		if !row.get_null('MIN_VERSIONS')! {
 			min_versions = row.get('MIN_VERSIONS')!.int_value()
@@ -295,7 +364,23 @@ fn read_config_rows(mut db vsql.Connection, dir string) !Config {
 		keep_deleted: keep_deleted
 		min_versions: min_versions
 		no_compress:  no_compress
+		small_chunks: small_chunks
 	}
+}
+
+// set_small_chunks changes the size that chunks must be smaller than to be
+// stored in the index. Stored chunks only move when cleanup runs.
+fn set_small_chunks(b Backup, n i64) ! {
+	mut db := open_database(b)!
+	defer {
+		db.close()
+	}
+	mut stmt := db.prepare('UPDATE config SET small_chunks = ?') or {
+		return at(.write_index, err)
+	}
+	stmt.query({
+		'?1': vsql.new_bigint_value(n)
+	}) or { return at(.write_index, err) }
 }
 
 // set_keep_deleted changes how many days deleted paths are kept (or
@@ -601,17 +686,77 @@ fn deleted_info_rows(mut db vsql.Connection, path string, as_of i64) !DeletedInf
 	return info
 }
 
-// known_objects returns the compression of every stored object.
-fn known_objects(mut db vsql.Connection) !map[string]string {
+// StoredObject is how a chunk is stored.
+struct StoredObject {
+	size        i64 // original size
+	stored_size i64
+	compression string
+	in_index    bool // in objects.data, not a file
+}
+
+// known_objects returns every stored object.
+fn known_objects(mut db vsql.Connection) !map[string]StoredObject {
 	return known_object_rows(mut db) or { return at(.read_index, err) }
 }
 
-fn known_object_rows(mut db vsql.Connection) !map[string]string {
-	mut result := map[string]string{}
-	for row in db.query('SELECT sha256, compression FROM objects')! {
-		result[row.get_string('SHA256')!] = row.get_string('COMPRESSION')!
+fn known_object_rows(mut db vsql.Connection) !map[string]StoredObject {
+	mut result := map[string]StoredObject{}
+	for row in db.query('SELECT sha256, size, stored_size, compression, data IS NULL AS on_disk FROM objects')! {
+		result[row.get_string('SHA256')!] = StoredObject{
+			size:        row.get('SIZE')!.int_value()
+			stored_size: row.get('STORED_SIZE')!.int_value()
+			compression: row.get_string('COMPRESSION')!
+			in_index:    row.get_bool('ON_DISK')! == .is_false
+		}
 	}
 	return result
+}
+
+// blob_value is data for objects.data, or NULL for none.
+fn blob_value(data ?[]u8) vsql.Value {
+	if d := data {
+		return vsql.new_binary_value(d)
+	}
+	return vsql.new_null_value(.is_blob)
+}
+
+// index_data returns what's stored in objects.data for sha, which must be
+// in the index.
+fn index_data(mut db vsql.Connection, sha string) ![]u8 {
+	mut stmt := db.prepare('SELECT data FROM objects WHERE sha256 = ?')!
+	for row in stmt.query({
+		'?1': vsql.new_varchar_value(sha)
+	})! {
+		if row.get_null('DATA')! {
+			break
+		}
+		lob := row.get_lob('DATA')!
+		size := lob.len()
+		mut result := []u8{cap: int(size)}
+		mut buf := []u8{len: 64 * 1024}
+		for result.len < size {
+			got := lob.read_at(result.len, mut buf)!
+			if got == 0 {
+				break
+			}
+			result << buf[..got]
+		}
+		if result.len != size {
+			return error('object ${sha} is truncated in the index')
+		}
+		return result
+	}
+	return error('object ${sha} is not in the index')
+}
+
+// load_object returns the original contents of the object sha, from the index
+// or the backup folder, checked against sha.
+fn load_object(mut db vsql.Connection, dir string, sha string, o StoredObject) ![]u8 {
+	if !o.in_index {
+		return read_object(dir, sha, o.compression)!
+	}
+	stored := index_data(mut db, sha) or { return at(.missing_object, err) }
+	return decode_object(sha, stored, o.compression, o.size)!
 }
 
 // known_manifests returns every manifest in parts.

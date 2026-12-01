@@ -14,6 +14,8 @@ struct FsckObject {
 	size        i64
 	stored_size i64
 	compression string
+	in_index    bool
+	data_len    i64 // the length of objects.data, for a chunk in the index
 }
 
 // fsck checks that the index and the objects in the backup folder agree. With
@@ -70,11 +72,35 @@ fn fsck(b Backup, hash bool, log fn (string)) !FsckResult {
 		}
 	}
 
-	// Every object in the index is on disk with the right size, and is used.
+	// Every object in the index is stored with the right size (as a file, or
+	// in the index), and is used.
 	mut shas := objects.keys()
 	shas.sort()
 	for sha in shas {
 		o := objects[sha]
+		if o.in_index {
+			if o.data_len != o.stored_size {
+				result.problems << 'object ${sha} is ${o.data_len} bytes in the index, the index says ${o.stored_size}'
+				continue
+			}
+			if sha !in used {
+				result.problems << 'object ${sha} is not used by any version'
+			}
+			if hash {
+				data := load_object(mut db, config.dir, sha, StoredObject{
+					size:        o.size
+					compression: o.compression
+					in_index:    true
+				}) or {
+					result.problems << err.msg()
+					continue
+				}
+				if data.len != o.size {
+					result.problems << 'object ${sha} is ${data.len} bytes when decompressed, the index says ${o.size}'
+				}
+			}
+			continue
+		}
 		path := object_path(config.dir, sha)
 		if !os.is_file(path) {
 			result.problems << 'object ${sha} is missing from the backup folder'
@@ -112,6 +138,8 @@ fn fsck(b Backup, hash bool, log fn (string)) !FsckResult {
 					result.problems << '${rel} is in the wrong folder'
 				} else if name !in objects {
 					result.problems << '${rel} is not in the index'
+				} else if objects[name].in_index {
+					result.problems << '${rel} is a leftover copy of a chunk in the index, cleanup removes it'
 				}
 			}
 		}
@@ -122,11 +150,14 @@ fn fsck(b Backup, hash bool, log fn (string)) !FsckResult {
 
 fn fsck_objects(mut db vsql.Connection) !map[string]FsckObject {
 	mut result := map[string]FsckObject{}
-	for row in db.query('SELECT sha256, size, stored_size, compression FROM objects')! {
+	for row in db.query('SELECT sha256, size, stored_size, compression, OCTET_LENGTH(data) AS data_len FROM objects')! {
+		in_index := !row.get_null('DATA_LEN')!
 		result[row.get_string('SHA256')!] = FsckObject{
 			size:        row.get('SIZE')!.int_value()
 			stored_size: row.get('STORED_SIZE')!.int_value()
 			compression: row.get_string('COMPRESSION')!
+			in_index:    in_index
+			data_len:    if in_index { row.get('DATA_LEN')!.int_value() } else { 0 }
 		}
 	}
 	return result
